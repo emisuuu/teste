@@ -1,6 +1,7 @@
 # Coloque este arquivo em: .github/workflows/build-atracdenc.yml
 # Depois: aba Actions > "Build atracdenc (Android)" > Run workflow.
-# Resultado: artifact "jniLibs" com <abi>/libatracdenc.so (executavel ATRAC3+).
+# Resultado: artifact "jniLibs" com <abi>/libatracdenc.so (encoder ATRAC3+)
+#            e <abi>/libffmpeg.so (decodificador minimo, so para ouvir o resultado).
 name: Build atracdenc (Android)
 
 on:
@@ -22,11 +23,6 @@ jobs:
 
       - name: Clonar libsndfile
         run: git clone --depth 1 --branch 1.2.2 https://github.com/libsndfile/libsndfile.git libsndfile
-
-      - name: Diagnostico do CMake do atracdenc
-        run: |
-          grep -n -i -E "gtest|find_package|pkg_check|sndfile|option\(" atracdenc/CMakeLists.txt || true
-          grep -n -i -E "gtest|find_package|pkg_check|sndfile" atracdenc/src/CMakeLists.txt || true
 
       - name: Compilar libsndfile (estatica)
         run: |
@@ -80,16 +76,78 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: atracdenc-${{ matrix.abi }}
+          name: bin-atracdenc-${{ matrix.abi }}
+          path: out/jniLibs
+
+  ffmpeg:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+    env:
+      API: "21"
+    steps:
+      - name: Clonar FFmpeg
+        run: git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+
+      - name: Configurar FFmpeg minimo (so ATRAC3/ATRAC3+ -> WAV)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          case "${{ matrix.abi }}" in
+            arm64-v8a)   TRIPLE=aarch64-linux-android;   ARCH=aarch64; CPU=armv8-a ;;
+            armeabi-v7a) TRIPLE=armv7a-linux-androideabi; ARCH=arm;     CPU=armv7-a ;;
+          esac
+          cd ffmpeg-src
+          ./configure \
+            --enable-cross-compile --target-os=android --arch=$ARCH --cpu=$CPU \
+            --cc="$TC/bin/${TRIPLE}${API}-clang" \
+            --cxx="$TC/bin/${TRIPLE}${API}-clang++" \
+            --ar="$TC/bin/llvm-ar" --nm="$TC/bin/llvm-nm" \
+            --ranlib="$TC/bin/llvm-ranlib" --strip="$TC/bin/llvm-strip" \
+            --extra-cflags="-fPIE" --extra-ldflags="-pie" \
+            --disable-everything --disable-autodetect --disable-asm \
+            --disable-doc --disable-debug --disable-network \
+            --disable-ffplay --disable-ffprobe \
+            --enable-ffmpeg --enable-small \
+            --enable-protocol=file \
+            --enable-demuxer=wav,oma \
+            --enable-muxer=wav \
+            --enable-decoder=atrac3,atrac3p \
+            --enable-encoder=pcm_s16le \
+            --enable-filter=aresample,anull,aformat,abuffer,abuffersink \
+            || { echo "=== config.log (final) ==="; tail -n 60 ffbuild/config.log; exit 1; }
+
+      - name: Compilar FFmpeg
+        run: |
+          cd ffmpeg-src
+          make -j"$(nproc)"
+
+      - name: Empacotar como libffmpeg.so
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          BIN="ffmpeg-src/ffmpeg"
+          ls -l "$BIN"
+          mkdir -p out/jniLibs/${{ matrix.abi }}
+          cp "$BIN" out/jniLibs/${{ matrix.abi }}/libffmpeg.so
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded out/jniLibs/${{ matrix.abi }}/libffmpeg.so
+          file out/jniLibs/${{ matrix.abi }}/libffmpeg.so
+          ls -l out/jniLibs/${{ matrix.abi }}/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-ffmpeg-${{ matrix.abi }}
           path: out/jniLibs
 
   bundle:
-    needs: build
+    needs: [build, ffmpeg]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: atracdenc-*
+          pattern: bin-*
           merge-multiple: true
           path: jniLibs
       - run: find jniLibs -type f
